@@ -276,6 +276,17 @@ export function deleteStoredCampaign(id: string): void {
   saveStoredCampaigns(updated);
 }
 
+function mergeCampaignPreservingMetadata(base: Campaign | undefined, incoming: Campaign): Campaign {
+  if (!base) return incoming;
+  return {
+    ...base,
+    ...incoming,
+    badge: incoming.badge ?? base.badge,
+    linkUrl: incoming.linkUrl ?? base.linkUrl,
+    ctaText: incoming.ctaText ?? base.ctaText,
+  };
+}
+
 /**
  * Fetches active hero campaigns by querying the backend API first,
  * falling back to or merging with localStorage campaigns.
@@ -311,28 +322,30 @@ export async function fetchActiveHeroCampaigns(): Promise<Campaign[]> {
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
-        apiCampaigns = data.filter(isHeroCampaign);
+        apiCampaigns = data;
       }
     }
   } catch {
     // API is offline — handled by stored/fallback campaigns
   }
 
-  const stored = getStoredCampaigns().filter(isHeroCampaign);
+  const stored = getStoredCampaigns();
 
-  // Merge unique campaigns: start with DEFAULT_HERO_CAMPAIGNS so new sliders are always included
+  // Merge unique campaigns before filtering active status so local inactive overrides stick
   const map = new Map<string, Campaign>();
   for (const c of DEFAULT_HERO_CAMPAIGNS) {
     map.set(c.id, c);
   }
   for (const c of stored) {
-    map.set(c.id, c);
+    map.set(c.id, mergeCampaignPreservingMetadata(map.get(c.id), c));
   }
   for (const c of apiCampaigns) {
-    map.set(c.id, c);
+    map.set(c.id, mergeCampaignPreservingMetadata(map.get(c.id), c));
   }
 
-  const result = Array.from(map.values()).map(normalizeCampaignToEnglish);
+  const result = Array.from(map.values())
+    .filter(isHeroCampaign)
+    .map(normalizeCampaignToEnglish);
 
   // If no active campaigns found, return default hero campaigns
   return result.length > 0 ? result : DEFAULT_HERO_CAMPAIGNS;
@@ -351,19 +364,23 @@ export async function fetchAllActiveCampaigns(): Promise<Campaign[]> {
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
-        apiCampaigns = data.filter((c) => c.status === "active");
+        apiCampaigns = data;
       }
     }
   } catch {
     // API is offline
   }
 
-  const stored = getStoredCampaigns().filter((c) => c.status === "active");
+  const stored = getStoredCampaigns();
   const map = new Map<string, Campaign>();
   for (const c of stored) map.set(c.id, c);
-  for (const c of apiCampaigns) map.set(c.id, c);
+  for (const c of apiCampaigns) {
+    map.set(c.id, mergeCampaignPreservingMetadata(map.get(c.id), c));
+  }
 
-  return Array.from(map.values()).map(normalizeCampaignToEnglish);
+  return Array.from(map.values())
+    .filter((c) => c.status === "active")
+    .map(normalizeCampaignToEnglish);
 }
 
 /**

@@ -18,6 +18,7 @@ import {
 } from "../_components/settings-ui";
 
 import {
+  DEFAULT_HERO_CAMPAIGNS,
   getStoredCampaigns,
   saveCustomCampaign,
   saveStoredCampaigns,
@@ -25,6 +26,42 @@ import {
   deleteStoredCampaign,
   normalizeCampaignToEnglish,
 } from "../../../../../lib/campaign-store";
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(id?: string): id is string {
+  return Boolean(id && UUID_REGEX.test(id));
+}
+
+function isNetworkOfflineError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    return (
+      err.message.includes("Backend API did not respond") ||
+      err.message.includes("Failed to fetch") ||
+      err.message.includes("NetworkError")
+    );
+  }
+  return false;
+}
+
+function dataUrlToFile(dataUrl: string, index: number): File | null {
+  try {
+    const [header, base64] = dataUrl.split(",");
+    if (!header || !base64) return null;
+    const mimeMatch = header.match(/data:([^;]+);base64/);
+    const mime = mimeMatch?.[1] || "image/jpeg";
+    const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "jpg";
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], `campaign-${Date.now()}-${index}.${ext}`, { type: mime });
+  } catch {
+    return null;
+  }
+}
 
 import {
   LuImage,
@@ -110,7 +147,16 @@ export default function CampaignsPage() {
     const storedData = getStoredCampaigns();
     const map = new Map<string, Campaign>();
     for (const c of storedData) map.set(c.id, c);
-    for (const c of apiData) map.set(c.id, c);
+    for (const c of apiData) {
+      const existing = map.get(c.id);
+      map.set(c.id, {
+        ...existing,
+        ...c,
+        badge: c.badge ?? existing?.badge,
+        linkUrl: c.linkUrl ?? existing?.linkUrl,
+        ctaText: c.ctaText ?? existing?.ctaText,
+      });
+    }
 
     setCampaigns(Array.from(map.values()).map(normalizeCampaignToEnglish));
     setLoading(false);
@@ -151,16 +197,7 @@ export default function CampaignsPage() {
     setModalOpen(true);
   }
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setSaving(true);
-    if (form.images.length === 0 && form.existingImages.length === 0) {
-      toast.error("At least one campaign image is required.");
-      setSaving(false);
-      return;
-    }
-
-    // Convert file objects to Data URLs for instant preview & persistence
+  async function saveLocallyFallback(existingId?: string) {
     const fileDataUrls: string[] = await Promise.all(
       form.images.map(
         (file) =>
@@ -172,10 +209,7 @@ export default function CampaignsPage() {
           })
       )
     );
-
-    const validFileDataUrls = fileDataUrls.filter(Boolean);
-    const combinedImages = [...form.existingImages, ...validFileDataUrls];
-
+    const combinedImages = [...form.existingImages, ...fileDataUrls.filter(Boolean)];
     const currentSection = sections.find((s) => s.id === form.sectionId) || {
       id: form.sectionId || "sec-feature-banner",
       title: "Feature Banner (Full-Width)",
@@ -183,9 +217,8 @@ export default function CampaignsPage() {
       page: "home",
     };
 
-    const campaignId = form.id || `camp-${Date.now()}`;
-    const newCampaign: Campaign = {
-      id: campaignId,
+    const localCampaign: Campaign = {
+      id: existingId || `camp-${Date.now()}`,
       title: form.title,
       description: form.description,
       status: form.status,
@@ -198,73 +231,145 @@ export default function CampaignsPage() {
       badge: form.badge || undefined,
       linkUrl: form.linkUrl || "/products",
       ctaText: form.ctaText || "SHOP NOW",
-      images: [
-        {
-          id: `img-${Date.now()}`,
-          images: combinedImages,
-        },
-      ],
+      images: [{ id: `img-${Date.now()}`, images: combinedImages }],
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+    saveCustomCampaign(localCampaign);
+  }
 
-    // 1. Save to local storage store so it immediately shows up on the website hero slider
-    saveCustomCampaign(newCampaign);
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (form.images.length === 0 && form.existingImages.length === 0) {
+      toast.error("At least one campaign image is required.");
+      return;
+    }
 
-    // 2. Also attempt backend API if running
+    setSaving(true);
     try {
+      const keepUrls = form.existingImages.filter((url) => !url.startsWith("data:"));
+      const dataUrlFiles = form.existingImages
+        .filter((url) => url.startsWith("data:"))
+        .map((url, idx) => dataUrlToFile(url, idx))
+        .filter((file): file is File => file !== null);
+      const uploadFiles = [...dataUrlFiles, ...form.images];
+
       const body = new FormData();
-      body.append("title", form.title);
+      body.append("title", form.title.trim());
       body.append("sectionId", form.sectionId || "sec-hero");
       body.append("status", form.status);
-      if (form.description) body.append("description", form.description);
+      if (form.description.trim() || form.id) {
+        body.append("description", form.description.trim());
+      }
       if (form.startAt) body.append("startAt", new Date(form.startAt).toISOString());
       if (form.endAt) body.append("endAt", new Date(form.endAt).toISOString());
+      body.append("hasDiscount", form.discountId ? "true" : "false");
       if (form.discountId) body.append("discountId", form.discountId);
-      for (const file of form.images) {
+      body.append("keepImages", JSON.stringify(keepUrls));
+      for (const file of uploadFiles) {
         body.append("images", file);
       }
 
-      if (form.id) {
-        body.append("keepImages", JSON.stringify(form.existingImages));
-        await apiRequest(`/campaigns/${form.id}`, { method: "PATCH", body });
+      let saved: Campaign;
+      if (isUuid(form.id)) {
+        try {
+          saved = await apiRequest<Campaign>(`/campaigns/${form.id}`, { method: "PATCH", body });
+        } catch (patchErr) {
+          if (patchErr instanceof Error && patchErr.message.toLowerCase().includes("not found")) {
+            saved = await apiRequest<Campaign>("/campaigns", { method: "POST", body });
+          } else {
+            throw patchErr;
+          }
+        }
       } else {
-        await apiRequest("/campaigns", { method: "POST", body });
+        saved = await apiRequest<Campaign>("/campaigns", { method: "POST", body });
       }
-    } catch {
-      // Backend may be offline in demo mode; local save already succeeded
-    }
 
-    toast.success("Campaign saved successfully! It is now live in the Hero section.");
-    setModalOpen(false);
-    setSaving(false);
-    await loadCampaigns();
+      const mergedCampaign: Campaign = {
+        ...saved,
+        badge: form.badge || undefined,
+        linkUrl: form.linkUrl || "/products",
+        ctaText: form.ctaText || "SHOP NOW",
+      };
+      saveCustomCampaign(mergedCampaign);
+
+      // Remove stale local-only record once promoted to a backend UUID
+      if (form.id && form.id !== saved.id) {
+        const isBuiltInDefault = DEFAULT_HERO_CAMPAIGNS.some((d) => d.id === form.id);
+        if (isBuiltInDefault) {
+          const current = getStoredCampaigns().map((c) =>
+            c.id === form.id ? { ...c, status: "inactive" as const } : c,
+          );
+          saveStoredCampaigns(current);
+        } else {
+          deleteStoredCampaign(form.id);
+        }
+      }
+
+      toast.success(
+        form.id
+          ? "Campaign updated successfully!"
+          : "Campaign saved successfully! It is now live.",
+      );
+      setModalOpen(false);
+      await loadCampaigns();
+    } catch (err) {
+      if (isNetworkOfflineError(err)) {
+        await saveLocallyFallback(form.id);
+        toast.warning("Backend API unreachable — saved locally in browser only.");
+        setModalOpen(false);
+        await loadCampaigns();
+      } else {
+        toast.error(err instanceof Error ? err.message : "Failed to save campaign.");
+      }
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function toggleStatus(c: Campaign) {
     const newStatus = c.status === "active" ? "inactive" : "active";
-    toggleStoredCampaignStatus(c.id);
     setCampaigns((prev) =>
       prev.map((item) => (item.id === c.id ? { ...item, status: newStatus } : item)),
     );
+
+    if (!isUuid(c.id)) {
+      toggleStoredCampaignStatus(c.id);
+      return;
+    }
+
     try {
       await apiRequest(`/campaigns/${c.id}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
       });
-    } catch {
-      // Local status already updated
+      toggleStoredCampaignStatus(c.id);
+    } catch (err) {
+      setCampaigns((prev) =>
+        prev.map((item) => (item.id === c.id ? { ...item, status: c.status } : item)),
+      );
+      toast.error(err instanceof Error ? err.message : "Failed to update campaign status.");
     }
   }
 
   async function confirmDelete() {
     if (!deleteModal.campaign) return;
-    deleteStoredCampaign(deleteModal.campaign.id);
-    setCampaigns((prev) => prev.filter((item) => item.id !== deleteModal.campaign?.id));
-    try {
-      await apiRequest(`/campaigns/${deleteModal.campaign.id}`, { method: "DELETE" });
-    } catch {}
+    const target = deleteModal.campaign;
+
+    if (isUuid(target.id)) {
+      try {
+        await apiRequest(`/campaigns/${target.id}`, { method: "DELETE" });
+      } catch (err) {
+        if (!isNetworkOfflineError(err)) {
+          toast.error(err instanceof Error ? err.message : "Failed to delete campaign.");
+          return;
+        }
+      }
+    }
+
+    deleteStoredCampaign(target.id);
+    setCampaigns((prev) => prev.filter((item) => item.id !== target.id));
     setDeleteModal({ open: false, campaign: null });
     toast.success("Campaign removed.");
   }
